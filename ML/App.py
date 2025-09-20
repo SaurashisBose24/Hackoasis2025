@@ -1,122 +1,113 @@
+from flask import Flask, request, jsonify
 import pandas as pd
-import numpy as np
-from sklearn.model_selection import GroupKFold
-from sklearn.metrics import mean_absolute_error
-import lightgbm as lgb
 import joblib
+import os
+from geopy.geocoders import Nominatim
+from model import train_and_save, make_yearly_lags, prepare_supervised  # reuse functions
 
-def make_yearly_lags(df, lags=[1,2,3]):
-    df = df.sort_values(['state','year']).copy()
-    for col in ['LST','Rainfall','soil_moisture','NDVI','Irrigation_mm','Nutrient_Status']:
-        for lag in lags:
-            df[f'{col}_lag{lag}'] = df.groupby('state')[col].shift(lag)
-    df['Rainfall_3y_mean'] = df.groupby('state')['Rainfall'].rolling(3, min_periods=1).mean().reset_index(0,drop=True)
-    df['year_idx'] = df['year'] - df['year'].min()
-    df['state_id'] = df['state'].astype('category').cat.codes
-    return df
+MODEL_PATH = "lgb_irrigation_yearly_core.pkl"
+PRED_FILE = "pred_irrigation_next_year_by_state.csv"
 
-def prepare_supervised(df, target, forecast_horizon_years=1):
-    df = df.copy()
-    df = df.sort_values(['state','year'])
-    df[f'{target}_tplus{forecast_horizon_years}'] = df.groupby('state')[target].shift(-forecast_horizon_years)
-    return df
+app = Flask(__name__)
 
-df = pd.read_excel("C:\Users\saurashis bose\Desktop\WebProjects\Hackoasis2025\ML\dataset_with_irrigation_and_ndvi_class.xlsx")
+# Load or train model at startup
+if not os.path.exists(MODEL_PATH):
+    print("⚠️ Model not found. Training now...")
+    train_and_save()
 
-if 'system:index' in df.columns:
-    df = df.drop(columns=['system:index'])
+model = joblib.load(MODEL_PATH)
 
-df['Nutrient_Status'] = df['Nutrient_Status'].map({'low':0, 'medium':1, 'high':2})
+# Preload predictions CSV for faster lookups
+pred_df = pd.read_csv(PRED_FILE) if os.path.exists(PRED_FILE) else None
 
-df_feats = make_yearly_lags(df, lags=[1,2,3])
 
-for col in ['Nutrient_Status_lag1','Nutrient_Status_lag2','Nutrient_Status_lag3']:
-    if col in df_feats.columns:
-        df_feats[col] = df_feats[col].map({'low':0, 'medium':1, 'high':2})
+# ---------------- Helper functions ----------------
+def preprocess_input(df):
+    if 'system:index' in df.columns:
+        df = df.drop(columns=['system:index'])
+    df['Nutrient_Status'] = df['Nutrient_Status'].map({'low': 0, 'medium': 1, 'high': 2})
+    df_feats = make_yearly_lags(df)
+    for col in ['Nutrient_Status_lag1', 'Nutrient_Status_lag2', 'Nutrient_Status_lag3']:
+        if col in df_feats.columns:
+            df_feats[col] = df_feats[col].map({'low': 0, 'medium': 1, 'high': 2})
+    df_feats = prepare_supervised(df_feats, target='Irrigation_mm')
+    exclude = ['state', 'year', 'Irrigation_mm', 'Irrigation_mm_tplus1']
+    features = [c for c in df_feats.columns if c not in exclude and not c.startswith('Irrigation_mm_tplus')]
+    df_feats[features] = df_feats[features].fillna(0).apply(pd.to_numeric)
+    return df_feats, features
 
-df_feats = prepare_supervised(df_feats, target='Irrigation_mm', forecast_horizon_years=1)
 
-exclude = ['state','year','Irrigation_mm','Irrigation_mm_tplus1']
-features = [c for c in df_feats.columns if c not in exclude and not c.startswith('Irrigation_mm_tplus')]
+def get_state_from_coords(lat, lon):
+    geolocator = Nominatim(user_agent="hackoasis_api")
+    location = geolocator.reverse((lat, lon), exactly_one=True)
+    if location is not None:
+        address = location.raw.get('address', {})
+        return address.get('state', None)
+    return None
 
-df_feats[features] = df_feats[features].fillna(0)
-df_feats[features] = df_feats[features].apply(pd.to_numeric)
 
-train_df = df_feats.dropna(subset=['Irrigation_mm_tplus1']).copy()
+# ---------------- Routes ----------------
+@app.route('/')
+def index():
+    return "Irrigation Prediction API is running."
 
-n_splits = min(2, len(train_df['state'].unique()))
-gkf = GroupKFold(n_splits=n_splits)
 
-X = train_df[features]
-y_irrig = train_df['Irrigation_mm_tplus1']
+@app.route('/predict', methods=['POST'])
+def predict():
+    """
+    Accepts JSON or CSV with new data and returns predicted irrigation for next year.
+    """
+    data = request.get_json() or request.files.get('file')
+    if data and hasattr(data, 'read'):
+        df_input = pd.read_csv(data)
+    elif data:
+        df_input = pd.DataFrame(data)
+    else:
+        return jsonify({'error': 'No data provided'}), 400
 
-models = {}
-fold = 0
-maes = []
+    df_feats, features = preprocess_input(df_input)
+    latest = df_feats.sort_values(['state', 'year']).groupby('state').tail(1)
+    X_next = latest[features]
+    next_preds = model.predict(X_next, num_iteration=model.best_iteration)
 
-for train_idx, val_idx in gkf.split(X, y_irrig, groups=train_df['state']):
-    fold += 1
-    X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
-    y_train, y_val = y_irrig.iloc[train_idx], y_irrig.iloc[val_idx]
+    results = latest[['state', 'year']].copy()
+    results['pred_irrigation_next_year'] = next_preds
+    results['pred_year'] = results['year'] + 1
+    return results.to_json(orient='records')
 
-    lgb_train = lgb.Dataset(X_train, label=y_train)
-    lgb_val = lgb.Dataset(X_val, label=y_val, reference=lgb_train)
 
-    params = {
-        'objective': 'regression',
-        'metric': 'mae',
-        'learning_rate': 0.05,
-        'num_leaves': 31,
-        'seed': 42,
-        'verbose': -1
-    }
+@app.route('/state-predict', methods=['GET'])
+def state_predict():
+    """
+    Query example:
+    /state-predict?lat=25.6&lon=85.1
+    Returns the irrigation prediction for the detected state from saved CSV.
+    """
+    lat = request.args.get('lat', type=float)
+    lon = request.args.get('lon', type=float)
+    if lat is None or lon is None:
+        return jsonify({'error': 'lat and lon query parameters are required'}), 400
 
-    model = lgb.train(
-        params,
-        lgb_train,
-        num_boost_round=2000,
-        valid_sets=[lgb_val],
-        callbacks=[lgb.early_stopping(stopping_rounds=50)]
-    )
+    state_name = get_state_from_coords(lat, lon)
+    if not state_name:
+        return jsonify({'error': 'Could not detect state from coordinates'}), 404
 
-    y_pred = model.predict(X_val, num_iteration=model.best_iteration)
-    mae = mean_absolute_error(y_val, y_pred)
-    print(f'Fold {fold} MAE (irrigation):', round(mae,3))
-    maes.append(mae)
-    models[f'fold{fold}'] = model
+    if pred_df is None:
+        return jsonify({'error': 'Prediction CSV not found on server'}), 500
 
-print('CV mean MAE:', round(np.mean(maes),3))
+    row = pred_df[pred_df['state'].str.lower() == state_name.lower()]
+    if row.empty:
+        return jsonify({'state': state_name, 'message': 'State not found in dataset'}), 404
 
-lgb_train_full = lgb.Dataset(X, label=y_irrig)
-final_params = {
-    'objective': 'regression',
-    'metric': 'mae',
-    'learning_rate': 0.05,
-    'num_leaves': 31,
-    'seed': 42,
-    'verbose': -1
-}
+    # Adjust column index to match your CSV (example: column 2 for predicted value)
+    pred_value = row.iloc[0, 2]  # assuming 3rd column is prediction
+    pred_year = row.iloc[0, -1]  # adjust if needed
+    return jsonify({
+        'state': state_name,
+        'predicted_irrigation_next_year': float(pred_value),
+        'pred_year': int(pred_year)
+    })
 
-final_lgb = lgb.train(
-    final_params,
-    lgb_train_full,
-    num_boost_round=1000
-)
 
-joblib.dump(final_lgb, 'lgb_irrigation_yearly_core.pkl')
-
-X_all = df_feats[features].apply(pd.to_numeric)
-df_feats['pred_irrigation'] = final_lgb.predict(X_all, num_iteration=final_lgb.best_iteration)
-
-latest = df_feats.sort_values(['state','year']).groupby('state').tail(1).copy()
-X_next = latest[features].apply(pd.to_numeric)
-next_preds = final_lgb.predict(X_next, num_iteration=final_lgb.best_iteration)
-results_next_year = latest[['state','year']].copy()
-results_next_year['pred_irrigation_next_year'] = next_preds
-results_next_year['pred_year'] = results_next_year['year'] + 1
-
-df_feats.to_csv('all_years_pred_irrigation.csv', index=False)
-results_next_year.to_csv('pred_irrigation_next_year_by_state.csv', index=False)
-
-print("Predictions for all years and next year saved.")
-print(results_next_year.head())
+if __name__ == '__main__':
+    app.run(debug=True)
